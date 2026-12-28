@@ -196,16 +196,25 @@ function needsPinMigration(row: SessionInfo): boolean {
  * from a page or drops for a gone chat matches the server. The owner is recorded now, so a replay
  * after a restart writes this chat, not a same-id one in the ambient profile.
  */
-function recordPinIntent(id: string, pinned: boolean, pinnedRow?: PinIntentRow, key = id): void {
+function recordPinIntent(
+  id: string,
+  pinned: boolean,
+  pinnedRow?: PinIntentRow,
+  key = id,
+  primaryRoute = false
+): void {
   const row = pinnedRow ?? loadedRowFor(id)
   lastRev = Math.max(Date.now(), lastRev + 1, (readPinIntents()[key]?.rev ?? 0) + 1)
   updatePinIntent(key, {
     pinned,
     rev: lastRev,
     profile: row?.profile?.trim() || null,
-    connectionId: row?.connection_id?.trim() || null
+    connectionId: row?.connection_id?.trim() || null,
+    ...(primaryRoute ? { primaryRoute: true as const } : {})
   })
-  countLocalToggle(id)
+  // Counted in the edit's own slot: another owner's copy moving must not read as a newer edit of
+  // this row when a sidebar write checks whether its own toggle was superseded (#148392).
+  countLocalToggle(key)
   clearRefusedNotices(key)
 
   if (pinned) {
@@ -304,7 +313,7 @@ function matchesPinOwner(
   const editConnection = trimmed(edit.connectionId) || null
 
   // An edit that names no machine and was not frozen onto the primary route is this window's.
-  if (!editConnection && !edit.routeLocked) {
+  if (!editConnection && !edit.routeLocked && !edit.primaryRoute) {
     return true
   }
 
@@ -341,7 +350,10 @@ export function capturePinEdits(
   const owner = effectiveSidebarOwner(row)
   const matches = (edit: PinIntent) => matchesPinOwner(edit, owner, installIdOf)
   const ids = [sessionPinId(row), row.id, ...(row._lineage_ids ?? [])]
-  const toggles = ids.map(localPinToggleCount)
+  // Count each id's toggles in ITS owner slot: unpinning a same-id copy on another machine or
+  // profile must not read as a newer edit of this row (#148392).
+  const keys = ids.map(id => pinJournalKey(id, row, installIdOf))
+  const toggles = keys.map(localPinToggleCount)
   const intents = readPinIntents(scope)
 
   function superseded(): boolean {
@@ -355,7 +367,8 @@ export function capturePinEdits(
     const current = readPinIntents()
 
     return ids.some((id, i) => {
-      if (localPinToggleCount(id) !== toggles[i]) {
+      // The toggle count is per owner slot; the journal entry is the one an edit of this id writes.
+      if (localPinToggleCount(keys[i]) !== toggles[i]) {
         return true
       }
 
@@ -470,6 +483,45 @@ function primaryConnectionOwner(): string | undefined {
 /** The machine the pin set follows: `$connection` is rescoped on every gateway pick. */
 function ambientConnectionOwner(): string {
   return $connection.get()?.connectionId?.trim() || ambientOwnerConnectionId() || 'local'
+}
+
+/** The profile this window's pin set writes as.
+ *
+ * The set is gateway-wide (its storage key carries no profile), so a bare id stands for this
+ * profile's copy: the live agent first (exactly what `resolvePinWriteRoute` picks for a
+ * connection-scoped write), then the connection's own, then the request scope. */
+function pinScopeProfile(): string {
+  return normalizeProfileKey(
+    $activeGatewayProfile.get() || trimmed($connection.get()?.profile) || getApiRequestProfile()
+  )
+}
+
+/** Whether `row` is the chat a bare pin-slot edit of this window names: on this window's machine and
+ *  in the profile it writes as. A same id in another profile of the same connection lives in a
+ *  different state store, so it keeps an owner-qualified slot of its own (#148392). */
+function rowMatchesPinScopeProfile(
+  row: SessionInfo,
+  installIdOf?: (connectionId: string) => string | undefined
+): boolean {
+  return ownedByPinScopeForInstall(row, installIdOf) && normalizeProfileKey(row.profile) === pinScopeProfile()
+}
+
+/** The journal slot an edit of `id` as the chat `row` describes lives under: the bare id for this
+ *  window's own pin slot, an owner-qualified key otherwise. The profile is never empty, so a
+ *  qualified key can never collapse back onto the bare one. */
+function pinJournalKey(
+  id: string,
+  row?: SessionInfo,
+  installIdOf?: (connectionId: string) => string | undefined
+): string {
+  if (row && rowMatchesPinScopeProfile(row, installIdOf)) {
+    return id
+  }
+
+  return pinIntentKey(id, {
+    connectionId: trimmed(row?.connection_id) || null,
+    profile: normalizeProfileKey(row?.profile)
+  })
 }
 
 /** The machine a row answers to. Its own tag wins; an untagged row belongs to the primary pool,
@@ -691,7 +743,9 @@ function trimmed(value?: null | string): string {
 }
 
 function resolveLockedPinRoute(intent: PinIntent) {
-  const connectionId = trimmed(intent.connectionId) || null
+  // A primary-route edit names no machine and must not borrow one: it rides the primary pool (and
+  // its per-profile remote override), never the gateway in front or a literal `local`.
+  const connectionId = intent.primaryRoute ? null : trimmed(intent.connectionId) || null
   const profile = normalizeProfileKey(trimmed(intent.profile))
   const scope: ProfileScope = connectionId
     ? { connectionId, profile }
@@ -708,7 +762,7 @@ function resolveLockedPinRoute(intent: PinIntent) {
 }
 
 function resolvePinWriteRoute(id: string, row: SessionInfo | undefined, intent?: PinIntent) {
-  if (intent?.routeLocked) {
+  if (intent?.routeLocked || intent?.primaryRoute) {
     return resolveLockedPinRoute(intent)
   }
 
@@ -1064,7 +1118,11 @@ function sendUnpin(key: string, intent: PinIntent): void {
   const scope = activeGatewayScopeSuffix()
   const generation = scopeGeneration
   const row = loadedRowFor(id)
-  const shouldRetry = pinWriteIntentGuard(id, key, intent.rev)
+  const latestWord = pinWriteIntentGuard(id, key, intent.rev)
+  // A pending Delete owns this chat's durable write: a replay now would land after its revision
+  // snapshot and make the DELETE answer 409. The intent stays journaled instead (see below), so a
+  // Delete that fails or rolls back still unpins the chat.
+  const shouldRetry = () => !isSessionRemovalPending(id) && latestWord()
   inflight.set(key, intent.rev)
 
   void writePin(id, false, row, intent, key, shouldRetry).then(
@@ -1079,7 +1137,18 @@ function sendUnpin(key: string, intent: PinIntent): void {
         return
       }
 
-      if (generation === scopeGeneration && isSupersededPinWrite(error, shouldRetry)) {
+      if (generation === scopeGeneration && (isSessionMutationSuperseded(error) || !latestWord())) {
+        if (latestWord() && isSessionRemovalPending(id)) {
+          // Deferred, not superseded: Delete owns the write and the retry was aborted only to stay
+          // out of its way. Keep the intent for after the removal and free the in-flight slot so
+          // the next flush sends it again — including after a Delete that failed and was rolled back.
+          if (inflight.get(key) === intent.rev) {
+            inflight.delete(key)
+          }
+
+          return
+        }
+
         settleSupersededPinIntent(id, key, intent.rev, scope)
 
         return
@@ -1233,6 +1302,20 @@ function flushPendingPins(intents: PinIntents): void {
   }
 }
 
+/** Whether a journaled edit was made for the machine AND profile this window's pin set writes as.
+ *  A primary-route edit belongs to the primary pool: it is this window's only while the ambient
+ *  connection IS that pool, so an untagged primary chat stays a different chat under a gateway in
+ *  front. An entry with no profile (a legacy one) is this window's by connection alone. */
+function intentTargetsPinScope(intent: PinIntent): boolean {
+  const connection = intent.connectionId?.trim() || primaryConnectionOwner() || ambientConnectionOwner()
+
+  if (connection !== ambientConnectionOwner()) {
+    return false
+  }
+
+  return !intent.profile || normalizeProfileKey(intent.profile) === pinScopeProfile()
+}
+
 /** Unpins the user made that no write has carried yet (now, or before a restart). */
 function flushUnpinIntents(current: ReadonlySet<string>, intents: PinIntents): void {
   for (const [key, intent] of Object.entries(intents)) {
@@ -1241,12 +1324,10 @@ function flushUnpinIntents(current: ReadonlySet<string>, intents: PinIntents): v
     }
 
     const id = pinIntentSessionId(key)
-    // An intent journalled for another machine's copy of this id must not drop a same-ID pin
-    // held here: the active connection's chat keeps its flag while that copy is unpinned.
-    const intentConnection = trimmed(intent.connectionId)
-    const ownedHere = !intentConnection || intentConnection === ambientConnectionOwner()
 
-    if (ownedHere && current.has(id)) {
+    // A row on another machine or in another profile is a different chat: unpinning its copy must
+    // not drop this window's same-id pin (#148392).
+    if (intentTargetsPinScope(intent) && current.has(id)) {
       // Back in this window's list without a newer pin (a stale window's write to the shared list):
       // the unpin is still the latest intent.
       dropPinnedSession(id)
@@ -1551,6 +1632,16 @@ export function settleRemotePinWrite(
  * connection keeps its pin) — but a held id with no active-connection twin is this window's own
  * stale pin, and is released. The journal names the row's owner and the PATCH routes there.
  */
+/** Retire the bare pin this window is releasing without a write: only a `pinned: true` entry, and
+ *  only that revision, so a newer edit or another owner's slot survives. */
+function retirePinIntent(id: string): void {
+  const edit = readPinIntents()[id]
+
+  if (edit?.pinned) {
+    updatePinIntent(id, null, { onlyRev: edit.rev })
+  }
+}
+
 export function unpinSessionDurable(sessionId: string, row?: SessionInfo): void {
   // The clicked row's exact duplicate lives on another machine: this window's pin set is not its
   // state.db, so the local set must not lose a same-ID chat of this window. A local toggle (tab,
@@ -1564,6 +1655,10 @@ export function unpinSessionDurable(sessionId: string, row?: SessionInfo): void 
     }
 
     if (release) {
+      // The set held this id from a pin made in THIS window (a bare journal entry), and the only row
+      // that answers to it is another machine's. Retire that intent first: a bare pin left behind is
+      // replayed into the set by the very next reconcile, re-arming the pin this click just removed.
+      retirePinIntent(sessionId)
       dropPinnedSession(sessionId)
     }
 
@@ -1611,13 +1706,12 @@ export function unpinSessionDurable(sessionId: string, row?: SessionInfo): void 
  *  racing it under a second key. Another machine's copy gets its owner-qualified slot: machine B's
  *  and machine C's copies of one id are different chats (#148392). */
 function journalDurableUnpin(sessionId: string, row: SessionInfo | undefined): void {
-  const owned = row != null && ownedByPinScopeForInstall(row)
-  // An untagged row belongs to the primary pool even while another gateway is in front, so the
-  // journal must name the RESOLVED machine: a null connection let `resolvePinWriteRoute` fall back
-  // to the foreground gateway, which then edited (or 404'd) a same-id copy.
-  const connectionId = row ? rowConnectionId(row) : null
-  const profile = trimmed(row?.profile) || null
-  const key = owned ? sessionId : pinIntentKey(sessionId, { connectionId, profile })
+  // An untagged row belongs to the primary pool even while another gateway is in front; it is not
+  // `local` either — a remote primary has no such machine, and a per-profile override re-points the
+  // primary per profile. Journalling it AS the primary route keeps it distinct from both, so the
+  // write rides the primary pool instead of a gateway in front or a literal `local` (#148392).
+  const primaryRoute = row != null && !trimmed(row.connection_id)
+  const key = pinJournalKey(sessionId, row)
 
   // Already the latest intent AND still on the wire: the flush pass owns it, and a second journal
   // entry would only re-send the same PATCH under a new revision. A journaled unpin whose write
@@ -1629,7 +1723,13 @@ function journalDurableUnpin(sessionId: string, row: SessionInfo | undefined): v
     return
   }
 
-  recordPinIntent(sessionId, false, row ? { ...row, connection_id: connectionId } : undefined, key)
+  recordPinIntent(
+    sessionId,
+    false,
+    row ? { ...row, connection_id: primaryRoute ? null : row.connection_id } : undefined,
+    key,
+    primaryRoute
+  )
   reconcile()
 }
 

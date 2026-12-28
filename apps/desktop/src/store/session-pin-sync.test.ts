@@ -33,7 +33,7 @@ import type { SidebarProjectTree } from '@/app/chat/sidebar/projects/workspace-g
 import { simplifiedPins } from '@/app/chat/sidebar/simplified-session-model'
 import { translateNow } from '@/i18n'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
-import { $pinnedSessionIds, unpinSession } from '@/store/layout'
+import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
 import { $portalNonExplicitShelfSessions, $portalProjectSessions } from '@/store/portal-projects'
 import { $portalCarriedSessions, $portalNoProjectPreviewSessions } from '@/store/portal-projects-carried'
 import { $activeGatewayProfile } from '@/store/profile'
@@ -1368,8 +1368,45 @@ describe('durable unpin owner and journal key', () => {
     unpinSessionDurable('primary-copy', primary)
     await flush()
 
-    // The resolved owner, not the foreground gateway: a bare row used to reach gw-b.
-    expect(patch.mock.calls).toEqual([['primary-copy', false, { connectionId: 'local', profile: 'default' }]])
+    // The primary route, not the foreground gateway (gw-b) and not a literal `local`: the pinned
+    // route lets the main process resolve the primary's own machine and profile override.
+    expect(patch.mock.calls).toEqual([
+      ['primary-copy', false, { connectionId: null, pinnedRoute: true, profile: 'default' }]
+    ])
+  })
+
+  it('journals an untagged row as the primary route, never as literal `local`', async () => {
+    // The primary route resolves to an unnamed remote (or a legacy per-profile remote override), and
+    // a kept gateway is in front: the untagged row names no machine, and the renderer must not
+    // invent `local` for it.
+    $primaryGatewayRoute.set({ connectionId: null, mode: 'remote' })
+    setConnection(remote('gw-b'))
+    const primary = row('primary-copy', { profile: 'default', pinned: true })
+    $sessions.set([primary])
+    await flush()
+    const write = deferred<{ ok: boolean }>()
+    patch.mockImplementationOnce(() => write.promise)
+    patch.mockClear()
+
+    unpinSessionDurable('primary-copy', primary)
+    await flush()
+
+    // Journaled while the write is out: the primary route is recorded, never a literal `local`, in
+    // the owner slot for the unnamed primary (not the bare id, which belongs to the gw-b in front).
+    expect(
+      readPinIntents()[pinIntentKey('primary-copy', { connectionId: null, profile: 'default' })]
+    ).toMatchObject({
+      connectionId: null,
+      pinned: false,
+      primaryRoute: true,
+      profile: 'default'
+    })
+    expect(patch.mock.calls).toEqual([
+      ['primary-copy', false, { connectionId: null, pinnedRoute: true, profile: 'default' }]
+    ])
+
+    write.resolve({ ok: true })
+    await flush()
   })
 
   it('journals an active row under the same bare key a later pin uses', async () => {
@@ -1532,6 +1569,122 @@ describe('durable unpin owner and journal key', () => {
       ['project-only', false],
       ['project-only', true]
     ])
+  })
+
+  it.each([true, false])('retires the bare pin intent when releasing a secondary row (server flag %s)', async pinned => {
+    const other = row('kept', { connection_id: 'remote-b', profile: 'default', pinned })
+    $sessions.set([other])
+    await flush()
+    // Pinned here, before the row said it lives on another machine: a bare `pinned: true` intent.
+    pinSession('kept')
+    await flush()
+    expect(readPinIntents().kept).toMatchObject({ pinned: true })
+    patch.mockClear()
+
+    unpinSessionDurable('kept', other)
+    await flush()
+    await flush()
+
+    // The hold is released AND its intent retired, so reconcile cannot adopt the pin right back.
+    expect($pinnedSessionIds.get()).toEqual([])
+    expect(readPinIntents().kept).toBeUndefined()
+
+    if (pinned) {
+      expect(patch.mock.calls).toEqual([['kept', false, { connectionId: 'remote-b', profile: 'default' }]])
+    } else {
+      // The remote copy already says unpinned; releasing the local hold is the whole edit.
+      expect(patch).not.toHaveBeenCalled()
+    }
+  })
+
+  it('sends separate unpins for the same id in two profiles of one machine', async () => {
+    const work = row('shared-id', { connection_id: 'local', profile: 'work', pinned: true })
+    const home = row('shared-id', { connection_id: 'local', profile: 'default', pinned: true })
+    $sessions.set([work, home])
+    await flush()
+    expect($pinnedSessionIds.get()).toEqual(['shared-id'])
+
+    const firstWrite = deferred<{ ok: boolean }>()
+    patch.mockClear()
+    patch.mockImplementationOnce(() => firstWrite.promise)
+
+    unpinSessionDurable('shared-id', work)
+    await flush()
+
+    // work's copy is a different chat in a different state.db: the default profile's pin stays held.
+    expect($pinnedSessionIds.get()).toEqual(['shared-id'])
+    expect(patch.mock.calls.map(call => call.slice(0, 3))).toEqual([
+      ['shared-id', false, { connectionId: 'local', profile: 'work' }]
+    ])
+
+    unpinSessionDurable('shared-id', home)
+    await flush()
+
+    // Two independent PATCHes, one per profile, even though the first has not answered.
+    expect(patch.mock.calls.map(call => call.slice(0, 3))).toEqual([
+      ['shared-id', false, { connectionId: 'local', profile: 'work' }],
+      ['shared-id', false, { connectionId: 'local', profile: 'default' }]
+    ])
+    expect($pinnedSessionIds.get()).toEqual([])
+
+    firstWrite.resolve({ ok: true })
+    await flush()
+  })
+
+  it('does not read another machine’s unpin as superseding this window’s write', async () => {
+    const active = row('twin', { pinned: true, profile: 'default' })
+    const other = row('twin', { connection_id: 'remote-b', pinned: true, profile: 'default' })
+    $sessions.set([active, other])
+    await flush()
+
+    const captured = capturePinEdits(active)
+    expect(captured.superseded()).toBe(false)
+
+    unpinSessionDurable('twin', other)
+    await flush()
+
+    // The remote copy moved; this window's own toggle count and journal slot did not.
+    expect(captured.superseded()).toBe(false)
+    expect(readPinIntents().twin).toBeUndefined()
+  })
+
+  it('defers an unpin retry while a Delete owns the chat, and sends it after the rollback', async () => {
+    const remoteRow = row('deleting', { connection_id: 'remote-b', pinned: true, profile: 'default' })
+    $sessions.set([remoteRow])
+    await flush()
+    patch.mockClear()
+
+    patch.mockImplementationOnce(async (id, pinned) => {
+      // The gateway answered a stale precondition; the shared client asks the gate before replaying.
+      // A Delete began meanwhile, so the retry must not advance the revision the DELETE snapshotted.
+      beginSessionMutation([id])
+      expect(patchOptions.at(-1)?.shouldRetry?.()).toBe(false)
+
+      throw new Error('session_mutation_superseded')
+    })
+
+    unpinSessionDurable('deleting', remoteRow)
+    await flush()
+    await flush()
+
+    const key = pinIntentKey('deleting', { connectionId: 'remote-b', profile: 'default' })
+
+    // Deferred, not superseded: the intent stays journaled and no retry PATCH follows the Delete.
+    expect(readPinIntents()[key]).toMatchObject({ pinned: false })
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    $sessions.set([remoteRow])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // The Delete failed and rolled its claim back: the unpin is still the latest word and runs.
+    endSessionMutation(['deleting'])
+    $sessions.set([remoteRow])
+    await flush()
+    await flush()
+
+    expect(patch).toHaveBeenCalledTimes(2)
+    expect(readPinIntents()[key]).toBeUndefined()
   })
 })
 

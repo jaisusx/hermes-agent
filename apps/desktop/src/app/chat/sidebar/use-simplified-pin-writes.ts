@@ -15,6 +15,8 @@ import {
   type SessionTombstoneGenerationSnapshot
 } from '@/store/session-removal'
 
+import { isSessionMutationSuperseded } from '../../../../../shared/src/session-http-mutations'
+
 import { sessionOwnerKey, useAmbientOwnerConnectionId } from './simplified-session-identity'
 
 // A successful remote pin must outlive the search and the sidebar mount that discovered it.
@@ -303,9 +305,18 @@ export function useSimplifiedPinWrites(
     })
 
     try {
-      await mutateSessionHttp(row.id, 'PATCH', { pinned: value }, pinScopeForRow(row))
+      // A stale-precondition retry re-reads the fence, so it must not replay this toggle once a
+      // newer Pin or Unpin of the chat is the user's latest word: another window's Pin can commit
+      // before this older Unpin reaches the server, and a replay would flip it back to `false`.
+      await mutateSessionHttp(row.id, 'PATCH', { pinned: value }, pinScopeForRow(row), undefined, undefined, undefined, {
+        shouldRetry: () => !superseded.current.has(key) && !edits.superseded()
+      })
       record(value ? 'ia.pin.pinned' : 'ia.pin.unpinned')
     } catch (error) {
+      if (isSessionMutationSuperseded(error)) {
+        // A newer edit owns the chat and nothing was written; `finally` retires this write.
+        return
+      }
       record('ia.pin.failed')
       setWrites(current => {
         if (superseded.current.has(key)) {

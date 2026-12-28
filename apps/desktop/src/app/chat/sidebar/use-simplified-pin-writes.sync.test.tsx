@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 
+import * as client from '@/api/client'
 import { setApiRequestConnection, setSessionOwnerResolver } from '@/api/client'
 import * as sessionsApi from '@/api/sessions'
 import type * as Hermes from '@/hermes'
@@ -48,6 +49,54 @@ afterEach(() => {
   remotePinWrite.mockReset()
   remotePinWrite.mockResolvedValue({ ok: true })
   vi.restoreAllMocks()
+})
+
+it('does not replay a sidebar unpin after a newer app pin wins the fence', async () => {
+  const chat = row('sidebar-race', true)
+  const writes: boolean[] = []
+  let revision = 1
+
+  // The real mutation client, fenced on the gateway: the older Unpin's stale-precondition retry is
+  // what must not replay its payload over the Pin another window committed first.
+  vi.spyOn(client, 'hermesApi').mockImplementation(async request => {
+    if (request.method !== 'PATCH') {
+      return { exists: true, runtime_revision: revision, runtime_generation: 1 } as never
+    }
+
+    const body = request.body as { pinned: boolean; expected_revision: number }
+
+    if (revision === 1 && !body.pinned) {
+      // The other window journals and completes its pin before this unpin reaches the server.
+      updatePinIntent(chat.id, { connectionId: null, profile: 'default', pinned: true, rev: 42 })
+      await sessionsApi.setSessionPinnedRemote(chat.id, true, {
+        connectionId: null,
+        pinnedRoute: true,
+        profile: 'default'
+      })
+    }
+
+    if (body.expected_revision !== revision) {
+      throw new Error('409: {"detail":"revision_conflict"}')
+    }
+
+    writes.push(body.pinned)
+    revision += 1
+
+    return { ok: true } as never
+  })
+
+  const { result } = renderHook(() => useSimplifiedPinWrites(null, vi.fn()))
+
+  try {
+    await act(async () => {
+      await result.current.setPinned(chat, false)
+    })
+
+    // Only the newer Pin was written: the older Unpin settled as superseded instead of replaying.
+    expect(writes).toEqual([true])
+  } finally {
+    updatePinIntent(chat.id, null)
+  }
 })
 
 function deferWrites() {

@@ -959,6 +959,9 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
  *  new activity lands it there — resolving through the tree keeps its tab
  *  titled and tinted instead of a grey "Session" placeholder.
  *
+ *  A tile whose route names an owner only ever resolves that owner's row: another machine's
+ *  same-id copy is a different chat, and handing it over sent the tile's pin write there (#148392).
+ *
  *  The slice scan is `ownerLookupSessionRows`, not `$sessions`: the sidebar
  *  fetch splits its rows three ways, and a telegram/discord/cron conversation
  *  is listed ONLY in `$messagingSessions` / `$cronSessions` — recents excludes
@@ -971,19 +974,30 @@ export function tileStoredRow(storedSessionId: string): SessionInfo | undefined 
   // The tile's own owner decides between same-id rows (a copied profile, or the same chat listed
   // from two connections): taking the first match let its pin write target the wrong copy.
   const owner = tileOwnerRoute($sessionTiles.get(), rows, storedSessionId)
+  const projectRows = $projectTree
+    .get()
+    .flatMap(p => [
+      ...p.repos.flatMap(r => r.groups.flatMap(g => g.sessions)),
+      ...(p.previewSessions ?? []),
+      ...(p.shelfSessions ?? [])
+    ])
+  const owned = sessionRowForOwner(storedSessionId, owner)
 
-  return (
-    sessionRowForOwner(storedSessionId, owner) ??
-    rows.find(match) ??
-    $projectTree
-      .get()
-      .flatMap(p => [
-        ...p.repos.flatMap(r => r.groups.flatMap(g => g.sessions)),
-        ...(p.previewSessions ?? []),
-        ...(p.shelfSessions ?? [])
-      ])
-      .find(match)
-  )
+  if (owned) {
+    return owned
+  }
+
+  // A tile routed to another owner takes no same-id copy of another machine or profile — not from
+  // the slices and not from the tree: that lookup is how a pin write reached the wrong copy (#148392).
+  if (owner) {
+    const sameOwner = (candidate: SessionInfo) =>
+      (!owner.connectionId || (candidate.connection_id?.trim() || 'local') === owner.connectionId.trim()) &&
+      (!owner.profile || (candidate.profile?.trim() || 'default') === owner.profile.trim())
+
+    return projectRows.find(candidate => match(candidate) && sameOwner(candidate))
+  }
+
+  return rows.find(match) ?? projectRows.find(match)
 }
 
 /** What `tileStoredRow` reads. A tab only re-renders for its own changes, so a part of it that

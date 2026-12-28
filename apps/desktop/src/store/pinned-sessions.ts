@@ -15,6 +15,10 @@ export interface PinIntent {
   connectionId: null | string
   /** Set once first dispatch froze the effective route, distinguishing primary (`connectionId: null`) from unresolved. */
   routeLocked?: true
+  /** The edit targets the primary pool — a row with no connection tag — not the gateway in front.
+   *  Kept apart from a named `connectionId` so the write keeps routing through the primary (and its
+   *  per-profile remote override) instead of the foreground gateway or a literal `local`. */
+  primaryRoute?: true
 }
 
 export type PinIntents = Record<string, PinIntent>
@@ -60,7 +64,8 @@ function sanitizeIntents(value: unknown): PinIntents {
         rev: intent.rev,
         profile: typeof intent.profile === 'string' ? intent.profile : null,
         connectionId: typeof intent.connectionId === 'string' ? intent.connectionId : null,
-        ...(intent.routeLocked === true ? { routeLocked: true as const } : {})
+        ...(intent.routeLocked === true ? { routeLocked: true as const } : {}),
+        ...(intent.primaryRoute === true ? { primaryRoute: true as const } : {})
       }
     }
   }

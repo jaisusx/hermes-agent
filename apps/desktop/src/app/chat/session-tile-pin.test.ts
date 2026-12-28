@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $pinnedSessionIds, pinSession } from '@/store/layout'
 import { $sessions } from '@/store/session'
+import * as sessionPins from '@/store/session-pin-sync'
 import { $sessionTiles } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -82,6 +83,21 @@ describe('toggleTilePin', () => {
     $sessionTiles.set([{ ownerRoute: { connectionId: 'remote-b', profile: 'default' }, storedSessionId: STORED }])
 
     expect(tileStoredRow(STORED)).toBe(mine)
+  })
+
+  it('does not hand a tile owned by C the loaded same-id copy from B', () => {
+    const b = row({ connection_id: 'gateway-b', pinned: true, profile: 'default' })
+    $sessions.set([b])
+    $sessionTiles.set([{ ownerRoute: { connectionId: 'gateway-c', profile: 'default' }, storedSessionId: STORED }])
+    const unpin = vi.spyOn(sessionPins, 'unpinSessionDurable')
+
+    expect(tileStoredRow(STORED)).toBeUndefined()
+
+    // The tile's Unpin toggles C's id, never B's row: no durable unpin was aimed at it.
+    toggleTilePin(STORED)
+    expect(unpin).not.toHaveBeenCalled()
+    expect(b.pinned).toBe(true)
+    expect($pinnedSessionIds.get()).toContain(STORED)
   })
 
   it('falls back to storedSessionId when the row is not loaded', () => {
