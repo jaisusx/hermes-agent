@@ -57,6 +57,34 @@ describe('ChatHeader identity slot', () => {
     $profiles.set([])
   })
 
+  it('offers Unpin for a server-flag-only pin the local set never adopted', () => {
+    $sessions.set([{ id: 'plain-session', message_count: 4, pinned: true, title: 'Quarterly planning notes' } as never])
+
+    renderHeader('plain-session')
+
+    expect(sessionActionsMenuProps.current?.pinned).toBe(true)
+  })
+
+  it('hands the open chat row to the pin toggle', () => {
+    const onToggleSelectedPin = vi.fn()
+    $sessions.set([PLAIN_SESSION])
+
+    render(
+      <ChatHeader
+        activeSessionId="runtime-1"
+        isRoutedSessionView={false}
+        onDeleteSelectedSession={vi.fn()}
+        onToggleSelectedPin={onToggleSelectedPin}
+        selectedSessionId="plain-session"
+      />
+    )
+
+    const onPin = sessionActionsMenuProps.current?.onPin as undefined | (() => void)
+    onPin?.()
+
+    expect(onToggleSelectedPin).toHaveBeenCalledWith(PLAIN_SESSION)
+  })
+
   it('opens the titlebar menu as a tab surface, so it never offers Open in new tab', () => {
     $sessions.set([PLAIN_SESSION])
 

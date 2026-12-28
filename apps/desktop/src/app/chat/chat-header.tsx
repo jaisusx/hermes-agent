@@ -56,7 +56,9 @@ function selectedSessionIsPinned(
   selectedSessionId: null | string
 ): boolean {
   if (session) {
-    return pinnedSessionIds.includes(sessionPinId(session))
+    // A pin adopted from the server (`pinned: true`) never enters `$pinnedSessionIds`; the menu
+    // must still offer Unpin for it, or a server-only pin has no way to be released.
+    return session.pinned === true || pinnedSessionIds.includes(sessionPinId(session))
   }
 
   return Boolean(selectedSessionId && pinnedSessionIds.includes(selectedSessionId))

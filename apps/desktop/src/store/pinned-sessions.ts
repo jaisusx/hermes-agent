@@ -162,13 +162,6 @@ export function setPinIntentSink(sink: null | PinIntentSink): void {
   pinIntentSink = sink
 }
 
-/** Journal an explicit pin/unpin for a row the local set does not hold (a server-flag-only pin, a
- *  lineage alias, another connection's copy). One sink call journals exactly one intent, so the
- *  next reconcile sends exactly one PATCH. */
-export function journalPinIntent(id: string, pinned: boolean, row?: PinIntentRow): void {
-  pinIntentSink?.(id, pinned, row)
-}
-
 /** Move the pin set to match what the gateway holds (a page's pin, a gone chat): no intent. */
 export function withoutPinIntent(change: () => void): void {
   quiet += 1

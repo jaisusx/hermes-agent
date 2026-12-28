@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- pin-sync tests share one module-global harness (store atoms, resetSessionPinMirror, watchSessionPins listeners); splitting the cross-owner/cross-profile regressions would duplicate that fixture and let one file's bookkeeping leak into another's
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesConnection } from '@/global'
@@ -58,7 +59,6 @@ import {
 import { deferred } from '../test/deferred'
 
 import {
-  journalPinIntent,
   pinIntentKey,
   readPinIntents,
   updatePinIntent,
@@ -155,7 +155,7 @@ describe('watchSessionPins', () => {
     $pinnedSessionIds.set([])
     await flush()
 
-    expect(patch).toHaveBeenCalledWith('b', false, undefined)
+    expect(patch).toHaveBeenCalledWith('b', false, 'default')
   })
 
   it('defers a pin whose row is not loaded, then flushes once it appears', async () => {
@@ -176,7 +176,7 @@ describe('watchSessionPins', () => {
     $pinnedSessionIds.set(['root'])
     await flush()
 
-    expect(patch).toHaveBeenCalledWith('root', true, undefined)
+    expect(patch).toHaveBeenCalledWith('root', true, 'default')
   })
 
   it('does not re-PATCH an already-mirrored pin on unrelated session updates', async () => {
@@ -433,7 +433,7 @@ describe('watchSessionPins', () => {
     $pinnedSessionIds.set(['failed'])
     await flush()
     await flush()
-    expect(patch).toHaveBeenCalledWith('failed', true, undefined)
+    expect(patch).toHaveBeenCalledWith('failed', true, 'default')
     patch.mockClear()
 
     // The pin waits, pending, for a retry; the sidebar unpins the chat meanwhile.
@@ -758,7 +758,7 @@ describe('watchSessionPins remote pull', () => {
     resetSessionPinMirror()
     withoutPinIntent(() => $pinnedSessionIds.set(['shared']))
     const remoteRow = row('shared', { connection_id: 'remote-b', pinned: false, profile: 'default' })
-    journalPinIntent('shared', true, remoteRow)
+    updatePinIntent('shared', { connectionId: 'remote-b', pinned: true, profile: 'default', rev: Date.now() })
     const hangB = deferred<{ ok: boolean }>()
     patch.mockImplementationOnce(() => hangB.promise)
     $sessions.set([remoteRow])
@@ -831,7 +831,7 @@ describe('watchSessionPins remote pull', () => {
     await flush()
 
     expect($pinnedSessionIds.get()).toContain('fresh')
-    expect(patch).toHaveBeenCalledWith('fresh', true, undefined)
+    expect(patch).toHaveBeenCalledWith('fresh', true, 'default')
   })
 
   it('does not revert a fresh local unpin while the loaded row still says pinned (#74570)', async () => {
@@ -846,7 +846,7 @@ describe('watchSessionPins remote pull', () => {
     await flush()
 
     expect($pinnedSessionIds.get()).not.toContain('sticky')
-    expect(patch).toHaveBeenCalledWith('sticky', false, undefined)
+    expect(patch).toHaveBeenCalledWith('sticky', false, 'default')
   })
 
   it('ignores a stale page that contradicts a write still in flight', async () => {
@@ -857,7 +857,7 @@ describe('watchSessionPins remote pull', () => {
     $sessions.set([row('race')])
     $pinnedSessionIds.set(['race'])
     await flush()
-    expect(patch).toHaveBeenCalledWith('race', true, undefined)
+    expect(patch).toHaveBeenCalledWith('race', true, 'default')
 
     // A list request issued before the PATCH lands still says pinned=false.
     // Honouring it would silently undo the pin the user just made.
@@ -882,7 +882,7 @@ describe('watchSessionPins remote pull', () => {
     $pinnedSessionIds.set(['acked'])
     await flush()
     await flush()
-    expect(patch).toHaveBeenCalledWith('acked', true, undefined)
+    expect(patch).toHaveBeenCalledWith('acked', true, 'default')
     patch.mockClear()
 
     // Post-ack, but this page predates the write.
@@ -974,7 +974,7 @@ describe('watchSessionPins remote pull', () => {
 
       $pinnedSessionIds.set([])
       await flush()
-      expect(patch).toHaveBeenCalledWith('survivor', false, undefined)
+      expect(patch).toHaveBeenCalledWith('survivor', false, 'default')
 
       vi.advanceTimersByTime(11_000)
 
@@ -1033,7 +1033,7 @@ describe('watchSessionPins remote pull', () => {
     // User unpins; the PATCH is held in flight so the guard stays armed.
     $pinnedSessionIds.set([])
     await flush()
-    expect(patch).toHaveBeenCalledWith('in-use', false, undefined)
+    expect(patch).toHaveBeenCalledWith('in-use', false, 'default')
 
     // The very next message re-spreads the painted row by VALUE.
     touchSessionActivity('in-use', { at: 12345, preview: 'next message' })
@@ -1065,7 +1065,7 @@ describe('watchSessionPins remote pull', () => {
 
     $pinnedSessionIds.set([])
     await flush()
-    expect(patch).toHaveBeenCalledWith('renamed', false, undefined)
+    expect(patch).toHaveBeenCalledWith('renamed', false, 'default')
 
     applySessionTitle('renamed', 'New Title')
     await flush()
@@ -1375,6 +1375,71 @@ describe('durable unpin owner and journal key', () => {
     ])
   })
 
+  it('paints and restores only the primary pool while a foreground gateway holds its own copy', async () => {
+    $primaryGatewayRoute.set({ connectionId: null, mode: 'remote' })
+    setConnection(remote('gw-b'))
+    $activeGatewayProfile.set('work')
+
+    try {
+      const primary = row('twin', { pinned: true, profile: 'default' })
+      const foreground = row('twin', { connection_id: 'gw-b', pinned: true, profile: 'work' })
+      $sessions.set([primary, foreground])
+      await flush()
+
+      // gw-b's copy is the pin this window's set follows; the untagged row is the primary's.
+      expect($pinnedSessionIds.get()).toEqual(['twin'])
+
+      const write = deferred<{ ok: boolean }>()
+      patch.mockClear()
+      patch.mockImplementationOnce(() => write.promise)
+
+      unpinSessionDurable('twin', primary)
+
+      expect(patch.mock.calls).toEqual([
+        ['twin', false, { connectionId: null, pinnedRoute: true, profile: 'default' }]
+      ])
+      // Only the primary's untagged row is painted; gw-b's same-id copy keeps its server flag.
+      expect($sessions.get().find(candidate => !candidate.connection_id)?.pinned).toBe(false)
+      expect($sessions.get().find(candidate => candidate.connection_id === 'gw-b')?.pinned).toBe(true)
+      // The write is not this window's to fence, and its held pin is not the primary's to drop.
+      expect($unconfirmedPinWrites.get()).not.toContain('twin')
+      expect($pinnedSessionIds.get()).toEqual(['twin'])
+
+      write.reject(new Error('503: upstream unavailable'))
+      await flush()
+      await flush()
+
+      expect($sessions.get().find(candidate => !candidate.connection_id)?.pinned).toBe(true)
+      expect($sessions.get().find(candidate => candidate.connection_id === 'gw-b')?.pinned).toBe(true)
+      expect($pinnedSessionIds.get()).toEqual(['twin'])
+    } finally {
+      $activeGatewayProfile.set('default')
+    }
+  })
+
+  it('never fences the active same-id chat when another connection copy is unpinned', async () => {
+    const active = row('twin', { pinned: true, profile: 'default' })
+    const other = row('twin', { connection_id: 'remote-b', pinned: true, profile: 'default' })
+    $sessions.set([active, other])
+    await flush()
+
+    const write = deferred<{ ok: boolean }>()
+    patch.mockClear()
+    patch.mockImplementationOnce(() => write.promise)
+
+    unpinSessionDurable('twin', other)
+
+    // The guard would hide/patch the active chat's own same-id pin while remote-b's write is out.
+    expect($unconfirmedPinWrites.get()).not.toContain('twin')
+
+    write.reject(new Error('503: upstream unavailable'))
+    await flush()
+    await flush()
+
+    expect($unconfirmedPinWrites.get()).not.toContain('twin')
+    expect($sessions.get().find(candidate => !candidate.connection_id)?.pinned).toBe(true)
+  })
+
   it('journals an untagged row as the primary route, never as literal `local`', async () => {
     // The primary route resolves to an unnamed remote (or a legacy per-profile remote override), and
     // a kept gateway is in front: the untagged row names no machine, and the renderer must not
@@ -1440,6 +1505,103 @@ describe('durable unpin owner and journal key', () => {
       ['one-key', false],
       ['one-key', true]
     ])
+  })
+
+  it('retires a stale owner-qualified unpin when a non-active profile is pinned again', async () => {
+    const home = row('shared-id', { pinned: false, profile: 'default' })
+    const work = row('shared-id', { connection_id: 'local', pinned: true, profile: 'work' })
+    $sessions.set([home, work])
+    await flush()
+
+    const unpinWrite = deferred<{ ok: boolean }>()
+    const pinWrite = deferred<{ ok: boolean }>()
+    patch.mockClear()
+    patch.mockImplementationOnce(() => unpinWrite.promise)
+    patch.mockImplementationOnce(() => pinWrite.promise)
+
+    unpinSessionDurable('shared-id', work)
+    await flush()
+
+    const qualified = pinIntentKey('shared-id', { connectionId: 'local', profile: 'work' })
+    expect(readPinIntents()[qualified]).toMatchObject({ pinned: false, profile: 'work' })
+
+    // The page the user is looking at now holds only work's copy, unpinned.
+    $sessions.set([{ ...work, pinned: false }])
+    await flush()
+    pinSession('shared-id')
+    await flush()
+
+    // The pin replaced the stale qualified unpin instead of racing it under a second key.
+    expect(readPinIntents()[qualified]).toBeUndefined()
+    expect(readPinIntents()['shared-id']).toMatchObject({ pinned: true, profile: 'work' })
+    expect(patch.mock.calls.at(-1)?.slice(0, 3)).toEqual([
+      'shared-id',
+      true,
+      { connectionId: 'local', profile: 'work' }
+    ])
+
+    unpinWrite.resolve({ ok: true })
+    pinWrite.resolve({ ok: true })
+    await flush()
+  })
+
+  it('sees an owner-qualified edit of a non-active profile supersede a captured write', async () => {
+    const work = row('shared-id', { connection_id: 'local', pinned: false, profile: 'work' })
+    $sessions.set([work])
+    await flush()
+
+    const captured = capturePinEdits(work)
+    expect(captured.superseded()).toBe(false)
+
+    // Another window's edit lands in the qualified slot this row's write belongs to, not the bare
+    // pin slot the captured toggle counts read before.
+    updatePinIntent(pinIntentKey('shared-id', { connectionId: 'local', profile: 'work' }), {
+      connectionId: 'local',
+      pinned: false,
+      profile: 'work',
+      rev: Date.now() + 1
+    })
+
+    expect(captured.superseded()).toBe(true)
+  })
+
+  it('sees a bare-slot toggle of a non-active profile supersede a captured write', async () => {
+    const work = row('shared-id', { connection_id: 'local', pinned: false, profile: 'work' })
+    $sessions.set([work])
+    await flush()
+
+    const captured = capturePinEdits(work)
+    expect(captured.superseded()).toBe(false)
+
+    // `pinSession` journals and counts under the bare id, while this row's own slot is qualified.
+    pinSession('shared-id')
+    await flush()
+
+    expect(captured.superseded()).toBe(true)
+  })
+
+  it('routes a row with no profile to default, never to the active twin profile', async () => {
+    $activeGatewayProfile.set('work')
+
+    try {
+      const twin = row('shared', { connection_id: 'local', pinned: true, profile: 'work' })
+      const remoteRow = row('shared', { connection_id: 'remote-b', pinned: true })
+      $sessions.set([twin, remoteRow])
+      await flush()
+      patch.mockClear()
+
+      unpinSessionDurable('shared', remoteRow)
+      await flush()
+
+      // The journal names an omitted profile as `default`; the loaded work-profile twin must not
+      // lend its profile to remote-b's PATCH.
+      expect(patch.mock.calls).toEqual([['shared', false, { connectionId: 'remote-b', profile: 'default' }]])
+      expect($sessions.get().find(candidate => candidate.connection_id === 'local')?.pinned).toBe(true)
+      expect($pinnedSessionIds.get()).toEqual(['shared'])
+      expect($unconfirmedPinWrites.get()).not.toContain('shared')
+    } finally {
+      $activeGatewayProfile.set('default')
+    }
   })
 
   it('unpins every held id of one conversation in a single batch', async () => {

@@ -79,6 +79,7 @@ import {
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { noteUserSessionOpen } from '@/store/session-open-intent'
 import { unpinSessionDurable } from '@/store/session-pin-sync'
+import type { SessionOwnerScope } from '@/store/session-request-router'
 import { sessionRowForOwner } from '@/store/session-row-owner'
 import { $sessionTiles, knownOwnerForSession, sessionOwnerOpenable } from '@/store/session-states'
 import { reportPendingUpdateRun } from '@/store/shared-metrics'
@@ -218,6 +219,7 @@ import {
   useOpenKeybindsListener,
   usePublishRestartPreviewServer
 } from './wiring-effects'
+import { resolveTogglePinRow } from './wiring-routing'
 
 // Surfaces (the four wired panes), the render context + WiredPane, and the
 // WiringActions/WiringApi contracts all live in sibling modules — this file is
@@ -1061,14 +1063,15 @@ export function ContribWiring({ children }: { children: ReactNode }) {
 
   // Pin/unpin a session (keybind: the chat in front; chat header: main's own) —
   // pinned on the durable lineage-root id so it survives auto-compression.
-  const togglePin = useCallback((sessionId: null | string, row?: SessionInfo) => {
+  const togglePin = useCallback((sessionId: null | string, row?: SessionInfo, owner?: SessionOwnerScope) => {
     if (!sessionId) {
       return
     }
 
-    // The clicked chat's own row: session ids are only unique per profile, so an id-only lookup
-    // can act on a same-id copy listed from another connection or profile (#92454).
-    const session = row ?? sessionRowForOwner(sessionId)
+    // The clicked chat's own row: session ids are only unique per connection and profile, so an
+    // id-only lookup can act on a same-id copy listed from another owner (#92454). An owner the
+    // caller resolved that no loaded row carries stays a strict miss, never that copy (#148392).
+    const session = resolveTogglePinRow({ owner, row, sessionId, sessionRowForOwner })
     const pinId = session ? sessionPinId(session) : sessionId
 
     if (session?.pinned === true || $pinnedSessionIds.get().includes(pinId)) {
@@ -1098,7 +1101,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
         ? sessionRowForOwner(focusedId, typeof owner === 'string' ? { profile: owner } : owner)
         : undefined
 
-      togglePin(focusedId, focusedRow)
+      togglePin(focusedId, focusedRow, owner)
     }
   })
 
@@ -1204,7 +1207,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     onSteerHidden: injectHiddenPrompt,
     onSubmit: submitText,
     onThreadMessagesChange: handleThreadMessagesChange,
-    onToggleSelectedPin: () => togglePin($selectedStoredSessionId.get()),
+    onToggleSelectedPin: session => togglePin($selectedStoredSessionId.get(), session),
     onTranscribeAudio: transcribeVoiceAudio,
     onTriggerCronJob: jobId =>
       triggerAndRefreshCronJobs(jobId, profileScope === ALL_PROFILES ? 'all' : profileScope)
